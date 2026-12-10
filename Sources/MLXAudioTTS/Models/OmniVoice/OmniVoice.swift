@@ -914,26 +914,34 @@ public final class OmniVoiceModel: Module, SpeechGenerationModel, @unchecked Sen
             throw AudioGenerationError.invalidInput("Invalid repository ID: \(repoID)")
         }
 
-        // Download and parse config
-        let configURL = try await ModelUtils.resolveOrDownloadModel(
-            repoID: repo,
-            requiredExtension: "json",
-            additionalMatchingPatterns: ["config.json"]
-        ).appendingPathComponent("config.json")
-
-        let configData = try Data(contentsOf: configURL)
-
-        // Load model weights first to infer actual num_audio_codebooks from checkpoint
-        let weightsURL = try await ModelUtils.resolveOrDownloadModel(
+        let directory = try await ModelUtils.resolveOrDownloadModel(
             repoID: repo,
             requiredExtension: ".safetensors",
-            additionalMatchingPatterns: ["model.safetensors"]
-        ).appendingPathComponent("model.safetensors")
-        var loadedWeights = try MLX.loadArrays(url: weightsURL)
-        let repoIs8Bit = repoID.lowercased().contains("omnivoice-8bit")
+            additionalMatchingPatterns: [
+                "config.json", "model.safetensors", "tokenizer*.json",
+                "audio_tokenizer/config.json", "audio_tokenizer/model.safetensors",
+            ],
+            cache: cache
+        )
+        return try await fromModelDirectory(directory, checkpointName: repoID)
+    }
+
+    /// Load a complete local checkpoint without consulting the Hub.
+    /// Pass the checkpoint name to preserve its BF16 or row-wise INT8 storage.
+    public static func fromModelDirectory(
+        _ directory: URL,
+        checkpointName: String
+    ) async throws -> OmniVoiceModel {
+        let configData = try Data(contentsOf: directory.appendingPathComponent("config.json"))
+        var loadedWeights = try MLX.loadArrays(
+            url: directory.appendingPathComponent("model.safetensors"))
+        let checkpoint = checkpointName.lowercased()
+        let repoIs8Bit = checkpoint.contains("omnivoice-8bit")
 
         // Parse and modify main config to match checkpoint
-        var configDict = try JSONSerialization.jsonObject(with: configData) as! [String: Any]
+        guard var configDict = try JSONSerialization.jsonObject(with: configData) as? [String: Any] else {
+            throw AudioGenerationError.invalidInput("Invalid OmniVoice checkpoint configuration")
+        }
         // Prefer the codebook count inferred from split checkpoint keys; fused
         // checkpoints (audio_embeddings.weight [C*V, H]) carry no per-codebook
         // keys, so fall back to the config value before the legacy default.
@@ -988,7 +996,7 @@ public final class OmniVoiceModel: Module, SpeechGenerationModel, @unchecked Sen
             }
             // Preserve reduced-precision checkpoints and packed integer weights.
             // Native MLX quantized layers require their weight tensors to stay uint32.
-            let modelWeights = (repoID.lowercased().contains("bf16") || repoIs8Bit)
+            let modelWeights = (checkpoint.contains("bf16") || repoIs8Bit)
                 ? sanitizedWeights
                 : sanitizedWeights.mapValues { $0.dtype.isFloatingPoint ? $0.asType(.float32) : $0 }
             try model.update(parameters: ModuleParameters.unflattened(modelWeights), verify: .noUnusedKeys)
@@ -996,21 +1004,9 @@ public final class OmniVoiceModel: Module, SpeechGenerationModel, @unchecked Sen
         }
         loadedWeights.removeAll(keepingCapacity: false)
 
-        // Load text tokenizer
-        model.tokenizer = try await AutoTokenizer.from(modelFolder: {
-            let dir = try await ModelUtils.resolveOrDownloadModel(
-                repoID: repo,
-                requiredExtension: "json",
-                additionalMatchingPatterns: ["tokenizer.json"]
-            )
-            return dir
-        }())
-
-        // Load audio tokenizer
-        model.audioTokenizer = try await OmniVoiceAudioTokenizer.fromPretrained(
-            repoID: repoID,
-            cache: cache
-        )
+        model.tokenizer = try await AutoTokenizer.from(modelFolder: directory)
+        model.audioTokenizer = try OmniVoiceAudioTokenizer.fromModelDirectory(
+            directory.appendingPathComponent("audio_tokenizer", isDirectory: true))
 
         return model
     }
@@ -1854,24 +1850,28 @@ public final class OmniVoiceAudioTokenizer: Module {
             throw AudioGenerationError.invalidInput("Invalid repository ID: \(repoID)")
         }
 
-        let configURL = try await ModelUtils.resolveOrDownloadModel(
-            repoID: repo,
-            requiredExtension: "json",
-            additionalMatchingPatterns: ["audio_tokenizer/config.json"]
-        ).appendingPathComponent("audio_tokenizer/config.json")
-
-        let configData = try Data(contentsOf: configURL)
-
-        // Load tokenizer weights first to infer actual n_codebooks
-        let weightsURL = try await ModelUtils.resolveOrDownloadModel(
+        let directory = try await ModelUtils.resolveOrDownloadModel(
             repoID: repo,
             requiredExtension: ".safetensors",
-            additionalMatchingPatterns: ["audio_tokenizer/model.safetensors"]
-        ).appendingPathComponent("audio_tokenizer/model.safetensors")
-        let rawWeights = try MLX.loadArrays(url: weightsURL)
+            additionalMatchingPatterns: [
+                "audio_tokenizer/config.json", "audio_tokenizer/model.safetensors",
+            ],
+            cache: cache
+        )
+        return try fromModelDirectory(
+            directory.appendingPathComponent("audio_tokenizer", isDirectory: true))
+    }
+
+    /// Load the audio codec of a complete local checkpoint.
+    public static func fromModelDirectory(_ directory: URL) throws -> OmniVoiceAudioTokenizer {
+        let configData = try Data(contentsOf: directory.appendingPathComponent("config.json"))
+        let rawWeights = try MLX.loadArrays(
+            url: directory.appendingPathComponent("model.safetensors"))
         let inferredNCodebooks = Self.inferNCodebooks(from: rawWeights) ?? 9
 
-        var configDict = try JSONSerialization.jsonObject(with: configData) as! [String: Any]
+        guard var configDict = try JSONSerialization.jsonObject(with: configData) as? [String: Any] else {
+            throw AudioGenerationError.invalidInput("Invalid OmniVoice checkpoint configuration")
+        }
 
         // Pull in nested acoustic_model_config values if present
         if let acoustic = configDict["acoustic_model_config"] as? [String: Any] {
