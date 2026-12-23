@@ -66,7 +66,7 @@ let package = Package(
 
     ],
     dependencies: [
-        .package(url: "https://github.com/ml-explore/mlx-swift.git", .upToNextMajor(from: "0.33.0")),
+        .package(url: "https://github.com/Layr-Labs/mlx-swift.git", revision: "c633d221d627898502046714dcca677d9374a1ab"),
         .package(url: "https://github.com/huggingface/swift-transformers.git", .upToNextMajor(from: "1.4.0")),
         .package(url: "https://github.com/huggingface/swift-huggingface.git", .upToNextMajor(from: "1.0.1")),
         .package(url: "https://github.com/facebook/zstd.git", from: "1.5.7")
@@ -81,10 +81,7 @@ let package = Package(
                 .product(name: "MLXNN", package: "mlx-swift"),
                 .product(name: "HuggingFace", package: "swift-huggingface"),
             ],
-            path: "Sources/MLXAudioCore",
-            swiftSettings: [
-                .unsafeFlags(["-Xfrontend", "-warn-concurrency"], .when(configuration: .debug))
-            ]
+            path: "Sources/MLXAudioCore"
         ),
 
         // MARK: - MLXAudioCodecs
